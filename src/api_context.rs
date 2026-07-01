@@ -7,16 +7,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use crate::common::{BunqyyError, SetupContext, BUNQ_BASE_URL};
-use crate::domains::oauth::get_access_token;
+use crate::domains::oauth::{get_access_token, OAuthError};
 use crate::http::{
-    get_unauthenticated_client, process_response_content, BunqResponse, WellKnownBunqHeaders,
+    BunqResponse, HttpError, WellKnownBunqHeaders, get_unauthenticated_client, process_response_content
 };
 use crate::signing::{create_signer, generate_keypair, Signer};
 
@@ -25,6 +26,19 @@ enum Endpoints {
     DeviceServer,
     SessionServer,
 }
+
+#[derive(Error, Debug)]
+pub(crate) enum AuthError {
+    #[error("unable to refresh session token")]
+    UnableToRefreshSession,
+}
+
+impl From<AuthError> for HttpError {
+    fn from(value: AuthError) -> Self {
+        HttpError::Auth(value)
+    }
+}
+
 
 impl Display for Endpoints {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -220,7 +234,7 @@ pub async fn get_api_context(setup_context: &SetupContext) -> anyhow::Result<Api
 
         Ok(api_context_from_storage)
     } else {
-        api_context = setup_api_context(setup_context).await?;
+        api_context = setup_api_context(setup_context)?;
         persist_config(&api_context, setup_context.storage_path.as_str());
 
         Ok(api_context)
@@ -259,74 +273,77 @@ fn set_permissions(path: &str) {
     fs::set_permissions(path, Permissions::from_mode(0o400)).expect("Failed to set permissions");
 }
 
-pub async fn refresh_session(api_context: ManagedApiContext) -> anyhow::Result<()> {
-    info!("Refreshing session");
+pub fn refresh_session(api_context: &ApiContext) -> Result<SessionContext, AuthError> {
+    info!("refreshing session");
 
-    let local_api_context = api_context.lock().await.clone();
-
-    let new_session = create_session(
-        local_api_context.api_key.clone(),
-        local_api_context.installation_context.token.clone(),
-        create_signer(
-            local_api_context
-                .installation_context
-                .private_key_client
-                .clone(),
-        ),
+    create_session(
+        &api_context.api_key,
+        &api_context.installation_context.token,
+        create_signer(&api_context.installation_context.private_key_client),
     )
-    .await
-    .with_context(|| "Failed to create a new session")?;
-
-    *api_context.lock().await = local_api_context.with_session_context(new_session);
-
-    Ok(())
+    .inspect(|new_session| {
+        debug!("refreshed session, valid until {}", new_session.valid_until);
+    })
 }
 
-pub async fn setup_api_context(setup_context: &SetupContext) -> anyhow::Result<ApiContext> {
+#[derive(Debug, Error)]
+pub(crate) enum SetupError {
+    #[error("an oauth issue occurred: {0}")]
+    OAuthIssue(OAuthError),
+    #[error("unable to fetch installation token")]
+    InstallationToken,
+}
+
+pub fn setup_api_context(setup_context: &SetupContext) -> Result<ApiContext, SetupError> {
     info!("Requesting access token");
+    return Err(SetupError::InstallationToken);
 
-    // Fetch an access token that will be used as the api_key – because we use oauth flow
-    let api_key = get_access_token(setup_context).await?;
-    let mut context_builder = ContextBuilder::new_for_environment(setup_context.environment);
-
-    context_builder.set_access_token(api_key.clone());
-
-    info!("Bunq gave us an access token ");
-    info!("Now creating an installation context");
-
-    let installation_context = get_installation_token().await?;
-
-    context_builder.set_installation_context(installation_context.clone());
-
-    info!("We\'ve got an installation context!");
-    info!("Registering device server");
-
-    let device_server_id = register_device(
-        api_key.clone(),
-        installation_context.token.clone(),
-        create_signer(installation_context.private_key_client.clone()),
-    )
-    .await?;
-
-    context_builder.set_device_id(device_server_id);
-
-    info!("Also the device is registered for the installation context!");
-
-    info!("Trying to create a session");
-
-    // todo deserializer properly
-    let session_context = create_session(
-        api_key,
-        installation_context.token,
-        create_signer(installation_context.private_key_client.clone()),
-    )
-    .await?;
-
-    context_builder.set_session_context(session_context);
-
-    info!("Session created – all set!");
-
-    context_builder.build()
+    // // Fetch an access token that will be used as the api_key – because we use oauth flow
+    // let api_key = match get_access_token(setup_context) {
+    //     Err(e) => return Err(SetupError::OAuthIssue(e)),
+    //     Ok(api_key) => api_key
+    // };
+    //
+    // let mut context_builder = ContextBuilder::new_for_environment(setup_context.environment);
+    //
+    // context_builder.set_access_token(api_key.clone());
+    //
+    // info!("Bunq gave us an access token ");
+    // info!("Now creating an installation context");
+    //
+    // let installation_context = get_installation_token();
+    //
+    // context_builder.set_installation_context(installation_context.clone());
+    //
+    // info!("We\'ve got an installation context!");
+    // info!("Registering device server");
+    //
+    // let device_server_id = register_device(
+    //     api_key.clone(),
+    //     installation_context.token.clone(),
+    //     create_signer(installation_context.private_key_client.clone()),
+    // )
+    // .await?;
+    //
+    // context_builder.set_device_id(device_server_id);
+    //
+    // info!("Also the device is registered for the installation context!");
+    //
+    // info!("Trying to create a session");
+    //
+    // // todo deserializer properly
+    // let session_context = create_session(
+    //     api_key,
+    //     installation_context.token,
+    //     create_signer(installation_context.private_key_client.clone()),
+    // )
+    // .await?;
+    //
+    // context_builder.set_session_context(session_context);
+    //
+    // info!("Session created – all set!");
+    //
+    // context_builder.build()
 }
 
 /// Check if there is an earlier context file
@@ -341,284 +358,289 @@ async fn register_device<'a>(
     session_token: String,
     signer: Signer,
 ) -> anyhow::Result<u64> {
-    let client = get_unauthenticated_client()?;
+    return Err(anyhow!("todo"));
 
-    #[derive(Serialize, Debug)]
-    struct Payload {
-        description: String,
-        secret: String,
-        permitted_ips: Vec<String>,
-    }
-
-    // Bind the api key to the current external IP of the server
-    // (implicitly let bunqyy decide, instead of forcing a value)
-    let data = Payload {
-        description: String::from("bunqyy"),
-        secret: api_key,
-        permitted_ips: Vec::new(),
-    };
-
-    let body_data = serde_json::to_string(&data).unwrap();
-
-    let body_signature = signer(body_data.as_bytes());
-
-    let response = client
-        .post(Endpoints::DeviceServer.to_string())
-        .header(
-            WellKnownBunqHeaders::Authentication.to_string(),
-            session_token,
-        )
-        .header(WellKnownBunqHeaders::Signature.to_string(), body_signature)
-        .body(body_data.clone())
-        .send()
-        .await?
-        .text()
-        .await?;
-
-    #[derive(Deserialize, Debug)]
-    struct Id {
-        id: u64,
-    }
-
-    #[derive(Deserialize, Debug)]
-    struct Content {
-        #[serde(rename = "Id")]
-        id: Id,
-    }
-
-    let response = process_response_content::<Content>(response.as_str())?;
-
-    let content = match response {
-        BunqResponse::Success(data) => data.response,
-        BunqResponse::Error(errors) => return Err(anyhow::anyhow!("Error: {:?}", errors.error)),
-    };
-
-    content
-        .iter()
-        .find_map(|content| Some(content.id.id))
-        .ok_or(anyhow!("Id not found in response"))
+    // let client = get_unauthenticated_client()?;
+    //
+    // #[derive(Serialize, Debug)]
+    // struct Payload {
+    //     description: String,
+    //     secret: String,
+    //     permitted_ips: Vec<String>,
+    // }
+    //
+    // // Bind the api key to the current external IP of the server
+    // // (implicitly let bunqyy decide, instead of forcing a value)
+    // let data = Payload {
+    //     description: String::from("bunqyy"),
+    //     secret: api_key,
+    //     permitted_ips: Vec::new(),
+    // };
+    //
+    // let body_data = serde_json::to_string(&data).unwrap();
+    //
+    // let body_signature = signer(body_data.as_bytes());
+    //
+    // let response = client
+    //     .post(Endpoints::DeviceServer.to_string())
+    //     .header(
+    //         WellKnownBunqHeaders::Authentication.to_string(),
+    //         session_token,
+    //     )
+    //     .header(WellKnownBunqHeaders::Signature.to_string(), body_signature)
+    //     .body(body_data.clone())
+    //     .send()
+    //     .await?
+    //     .text()
+    //     .await?;
+    //
+    // #[derive(Deserialize, Debug)]
+    // struct Id {
+    //     id: u64,
+    // }
+    //
+    // #[derive(Deserialize, Debug)]
+    // struct Content {
+    //     #[serde(rename = "Id")]
+    //     id: Id,
+    // }
+    //
+    // let response = process_response_content::<Content>(response.as_str())?;
+    //
+    // let content = match response {
+    //     BunqResponse::Success(data) => data.response,
+    //     BunqResponse::Error(errors) => return Err(anyhow::anyhow!("Error: {:?}", errors.error)),
+    // };
+    //
+    // content
+    //     .iter()
+    //     .find_map(|content| Some(content.id.id))
+    //     .ok_or(anyhow!("Id not found in response"))
 }
 
 /// Create a session in bunqyy. This session allows us to make authenticated
 /// api calls; in other words, this is the final step before using their api fully.
-async fn create_session(
-    api_key: String,
-    installation_token: String,
+fn create_session<S: AsRef<str>>(
+    api_key: S,
+    installation_token: S,
     signer: Signer,
-) -> anyhow::Result<SessionContext> {
-    let client = get_unauthenticated_client()?;
-
-    #[derive(Serialize, Debug)]
-    struct Payload {
-        secret: String,
-    }
-
-    let data = Payload { secret: api_key };
-
-    let body_data =
-        serde_json::to_string(&data).with_context(|| "failed to serialize payload for session")?;
-
-    let body_signature = signer(body_data.as_bytes());
-
-    let response = client
-        .post(Endpoints::SessionServer.to_string())
-        .header(
-            WellKnownBunqHeaders::Authentication.to_string(),
-            installation_token,
-        )
-        .header(WellKnownBunqHeaders::Signature.to_string(), body_signature)
-        .body(body_data.clone())
-        .send()
-        .await?
-        .text()
-        .await?;
-
-    #[derive(Deserialize, Debug, Copy, Clone)]
-    #[allow(dead_code)]
-    struct Id {
-        id: u64,
-    }
-
-    #[derive(Deserialize, Debug, Clone)]
-    #[allow(dead_code)]
-    struct Token {
-        id: u64,
-        created: String,
-        updated: String,
-        token: String,
-    }
-
-    #[derive(Debug, Clone, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct RequestedByUser {
-        #[serde(rename = "UserPerson")]
-        pub user_person: UserPerson,
-    }
-
-    #[derive(Debug, Clone, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct GrantedByUser {
-        #[serde(rename = "UserPerson")]
-        pub user_person: UserPerson,
-    }
-
-    #[derive(Debug, Clone, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UserApiKey {
-        pub id: u64,
-        #[serde(rename = "requested_by_user")]
-        pub requested_by_user: RequestedByUser,
-        #[serde(rename = "granted_by_user")]
-        pub granted_by_user: GrantedByUser,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct UserPerson {
-        pub id: u64,
-        #[serde(rename = "display_name")]
-        pub display_name: String,
-        #[serde(rename = "public_nick_name")]
-        pub public_nick_name: String,
-        #[serde(rename = "session_timeout")]
-        pub session_timeout: u64,
-    }
-
-    #[derive(Deserialize, Clone, Debug)]
-    #[allow(dead_code)]
-    enum Content {
-        Token(Token),
-        UserApiKey(UserApiKey),
-        Id(Id),
-    }
-
-    impl Content {
-        fn get_token(&self) -> Option<Token> {
-            match self {
-                Content::Token(token) => Some(token.clone()),
-                _ => None,
-            }
-        }
-
-        fn get_user_api_key(&self) -> Option<UserApiKey> {
-            match self {
-                Content::UserApiKey(user_api_key) => Some(user_api_key.clone()),
-                _ => None,
-            }
-        }
-    }
-
-    let response = process_response_content::<Content>(response.as_ref())
-        .with_context(|| "failed to process response content of session creation")?;
-
-    let content = match response {
-        BunqResponse::Success(data) => data.response,
-        BunqResponse::Error(errors) => return Err(anyhow!("Error: {:?}", errors.error)),
-    };
-
-    let token = content.iter().find_map(|content| content.get_token());
-    let user_api_key = content
-        .iter()
-        .find_map(|content| content.get_user_api_key());
-
-    let (token, user_api_key) = match (token, user_api_key) {
-        (Some(token), Some(user_api_key)) => (token, user_api_key),
-        _ => return Err(anyhow!("Token or UserApiKey not found in response")),
-    };
-
-    Ok(SessionContext {
-        token: token.token,
-        valid_until: Utc::now()
-            + ChronoDuration::seconds(
-                user_api_key.requested_by_user.user_person.session_timeout as i64,
-            ),
-        user_id: user_api_key.id,
-        user_api_key: SessionUserApiKey {
-            id: user_api_key.id,
-            requested_by_user: UserInformation {
-                id: user_api_key.requested_by_user.user_person.id,
-                display_name: user_api_key.requested_by_user.user_person.display_name,
-                public_nick_name: user_api_key.requested_by_user.user_person.public_nick_name,
-                session_timeout: user_api_key.requested_by_user.user_person.session_timeout,
-            },
-            granted_by_user: UserInformation {
-                id: user_api_key.requested_by_user.user_person.id,
-                display_name: user_api_key.granted_by_user.user_person.display_name,
-                public_nick_name: user_api_key.granted_by_user.user_person.public_nick_name,
-                session_timeout: user_api_key.granted_by_user.user_person.session_timeout,
-            },
-        },
-    })
+) -> Result<SessionContext, AuthError> {
+    return Err(AuthError::UnableToRefreshSession);
+    // let client = get_unauthenticated_client()?;
+    //
+    // #[derive(Serialize, Debug)]
+    // struct Payload {
+    //     secret: String,
+    // }
+    //
+    // let data = Payload { secret: api_key };
+    //
+    // let body_data =
+    //     serde_json::to_string(&data).with_context(|| "failed to serialize payload for session")?;
+    //
+    // let body_signature = signer(body_data.as_bytes());
+    //
+    // let response = client
+    //     .post(Endpoints::SessionServer.to_string())
+    //     .header(
+    //         WellKnownBunqHeaders::Authentication.to_string(),
+    //         installation_token,
+    //     )
+    //     .header(WellKnownBunqHeaders::Signature.to_string(), body_signature)
+    //     .body(body_data.clone())
+    //     .send()
+    //     .await?
+    //     .text()
+    //     .await?;
+    //
+    // #[derive(Deserialize, Debug, Copy, Clone)]
+    // #[allow(dead_code)]
+    // struct Id {
+    //     id: u64,
+    // }
+    //
+    // #[derive(Deserialize, Debug, Clone)]
+    // #[allow(dead_code)]
+    // struct Token {
+    //     id: u64,
+    //     created: String,
+    //     updated: String,
+    //     token: String,
+    // }
+    //
+    // #[derive(Debug, Clone, Deserialize)]
+    // #[serde(rename_all = "camelCase")]
+    // struct RequestedByUser {
+    //     #[serde(rename = "UserPerson")]
+    //     pub user_person: UserPerson,
+    // }
+    //
+    // #[derive(Debug, Clone, Deserialize)]
+    // #[serde(rename_all = "camelCase")]
+    // struct GrantedByUser {
+    //     #[serde(rename = "UserPerson")]
+    //     pub user_person: UserPerson,
+    // }
+    //
+    // #[derive(Debug, Clone, Deserialize)]
+    // #[serde(rename_all = "camelCase")]
+    // struct UserApiKey {
+    //     pub id: u64,
+    //     #[serde(rename = "requested_by_user")]
+    //     pub requested_by_user: RequestedByUser,
+    //     #[serde(rename = "granted_by_user")]
+    //     pub granted_by_user: GrantedByUser,
+    // }
+    //
+    // #[derive(Debug, Clone, PartialEq, Deserialize)]
+    // #[serde(rename_all = "camelCase")]
+    // struct UserPerson {
+    //     pub id: u64,
+    //     #[serde(rename = "display_name")]
+    //     pub display_name: String,
+    //     #[serde(rename = "public_nick_name")]
+    //     pub public_nick_name: String,
+    //     #[serde(rename = "session_timeout")]
+    //     pub session_timeout: u64,
+    // }
+    //
+    // #[derive(Deserialize, Clone, Debug)]
+    // #[allow(dead_code)]
+    // enum Content {
+    //     Token(Token),
+    //     UserApiKey(UserApiKey),
+    //     Id(Id),
+    // }
+    //
+    // impl Content {
+    //     fn get_token(&self) -> Option<Token> {
+    //         match self {
+    //             Content::Token(token) => Some(token.clone()),
+    //             _ => None,
+    //         }
+    //     }
+    //
+    //     fn get_user_api_key(&self) -> Option<UserApiKey> {
+    //         match self {
+    //             Content::UserApiKey(user_api_key) => Some(user_api_key.clone()),
+    //             _ => None,
+    //         }
+    //     }
+    // }
+    //
+    // let response = process_response_content::<Content>(response.as_ref())
+    //     .with_context(|| "failed to process response content of session creation")?;
+    //
+    // let content = match response {
+    //     BunqResponse::Success(data) => data.response,
+    //     BunqResponse::Error(errors) => return Err(anyhow!("Error: {:?}", errors.error)),
+    // };
+    //
+    // let token = content.iter().find_map(|content| content.get_token());
+    // let user_api_key = content
+    //     .iter()
+    //     .find_map(|content| content.get_user_api_key());
+    //
+    // let (token, user_api_key) = match (token, user_api_key) {
+    //     (Some(token), Some(user_api_key)) => (token, user_api_key),
+    //     _ => return Err(anyhow!("Token or UserApiKey not found in response")),
+    // };
+    //
+    // Ok(SessionContext {
+    //     token: token.token,
+    //     valid_until: Utc::now()
+    //         + ChronoDuration::seconds(
+    //             user_api_key.requested_by_user.user_person.session_timeout as i64,
+    //         ),
+    //     user_id: user_api_key.id,
+    //     user_api_key: SessionUserApiKey {
+    //         id: user_api_key.id,
+    //         requested_by_user: UserInformation {
+    //             id: user_api_key.requested_by_user.user_person.id,
+    //             display_name: user_api_key.requested_by_user.user_person.display_name,
+    //             public_nick_name: user_api_key.requested_by_user.user_person.public_nick_name,
+    //             session_timeout: user_api_key.requested_by_user.user_person.session_timeout,
+    //         },
+    //         granted_by_user: UserInformation {
+    //             id: user_api_key.requested_by_user.user_person.id,
+    //             display_name: user_api_key.granted_by_user.user_person.display_name,
+    //             public_nick_name: user_api_key.granted_by_user.user_person.public_nick_name,
+    //             session_timeout: user_api_key.granted_by_user.user_person.session_timeout,
+    //         },
+    //     },
+    // })
 }
 
 /// Get an installation context from bunqyy
-pub async fn get_installation_token() -> anyhow::Result<InstallationContext> {
-    log::info!("Attempting to register installation token");
-    #[derive(Debug, Clone, PartialEq, Deserialize)]
-    enum Content {
-        Token(Token),
-        ServerPublicKey(ServerPublicKey),
-        #[serde(untagged)]
-        Unknown(Value),
-    }
-
-    #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
-    pub struct Token {
-        pub token: String,
-    }
-
-    #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
-    pub struct ServerPublicKey {
-        pub server_public_key: String,
-    }
-
-    let client = get_unauthenticated_client()?;
-
-    log::info!("generating new keys for installation token");
-    let keypair = generate_keypair();
-
-    let public_key_pem = String::from_utf8(keypair.public_key_to_pem()?)?;
-
-    let data = HashMap::from([("client_public_key", public_key_pem.to_string())]);
-
-    let response = client
-        .post(Endpoints::Installation.to_string())
-        .json(&data)
-        .send()
-        .await?
-        .text()
-        .await?;
-
-    let response = process_response_content::<Content>(response.as_str())?;
-
-    let content = match response {
-        BunqResponse::Success(data) => data.response,
-        BunqResponse::Error(errors) => return Err(anyhow::anyhow!("Error: {:?}", errors.error)),
-    };
-
-    let token = content.iter().find_map(|content| match content {
-        Content::Token(token) => Some(token.clone()),
-        _ => None,
-    });
-
-    let server_public_key = content.iter().find_map(|content| match content {
-        Content::ServerPublicKey(server_public_key) => Some(server_public_key.clone()),
-        _ => None,
-    });
-
-    let (token, server_public_key) = match (token, server_public_key) {
-        (Some(token), Some(server_public_key)) => (token, server_public_key),
-        _ => {
-            return Err(anyhow::anyhow!(
-                "Token or ServerPublicKey not found in response"
-            ))
-        }
-    };
-
-    Ok(InstallationContext {
-        token: token.token,
-        private_key_client: String::from_utf8(keypair.private_key_to_pem_pkcs8().unwrap()).unwrap(),
-        public_key_client: public_key_pem,
-        public_key_server: server_public_key.server_public_key.clone(),
-    })
+pub fn get_installation_token() -> Result<InstallationContext, SetupError> {
+    return Err(SetupError::InstallationToken);
+    // log::info!("Attempting to register installation token");
+    //
+    // #[derive(Debug, Clone, PartialEq, Deserialize)]
+    // enum Content {
+    //     Token(Token),
+    //     ServerPublicKey(ServerPublicKey),
+    //     #[serde(untagged)]
+    //     Unknown(Value),
+    // }
+    //
+    // #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+    // pub struct Token {
+    //     pub token: String,
+    // }
+    //
+    // #[derive(Default, Debug, Clone, PartialEq, Deserialize)]
+    // pub struct ServerPublicKey {
+    //     pub server_public_key: String,
+    // }
+    //
+    // let client = get_unauthenticated_client()?;
+    //
+    // log::info!("generating new keys for installation token");
+    // let keypair = generate_keypair();
+    //
+    // let public_key_pem = String::from_utf8(keypair.public_key_to_pem()?)?;
+    //
+    // let data = HashMap::from([("client_public_key", public_key_pem.to_string())]);
+    //
+    // let response = client
+    //     .post(Endpoints::Installation.to_string())
+    //     .json(&data)
+    //     .send()
+    //     .await?
+    //     .text()
+    //     .await?;
+    //
+    // let response = process_response_content::<Content>(response.as_str())?;
+    //
+    // let content = match response {
+    //     BunqResponse::Success(data) => data.response,
+    //     BunqResponse::Error(errors) => return Err(anyhow::anyhow!("Error: {:?}", errors.error)),
+    // };
+    //
+    // let token = content.iter().find_map(|content| match content {
+    //     Content::Token(token) => Some(token.clone()),
+    //     _ => None,
+    // });
+    //
+    // let server_public_key = content.iter().find_map(|content| match content {
+    //     Content::ServerPublicKey(server_public_key) => Some(server_public_key.clone()),
+    //     _ => None,
+    // });
+    //
+    // let (token, server_public_key) = match (token, server_public_key) {
+    //     (Some(token), Some(server_public_key)) => (token, server_public_key),
+    //     _ => {
+    //         return Err(anyhow::anyhow!(
+    //             "Token or ServerPublicKey not found in response"
+    //         ))
+    //     }
+    // };
+    //
+    // Ok(InstallationContext {
+    //     token: token.token,
+    //     private_key_client: String::from_utf8(keypair.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+    //     public_key_client: public_key_pem,
+    //     public_key_server: server_public_key.server_public_key.clone(),
+    // })
 }

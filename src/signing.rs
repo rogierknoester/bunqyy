@@ -24,8 +24,8 @@ pub(crate) fn generate_keypair() -> PKey<Private> {
 
 /// Sign the passed data with the provided private key
 /// will return the signed data as a base64 encoded string
-fn sign_bytes_data_to_string(data: &[u8], private_key_pem: String) -> String {
-    let private_key = PKey::private_key_from_pem(private_key_pem.as_bytes()).unwrap();
+fn sign_bytes_data_to_string<S: AsRef<str>>(data: &[u8], private_key_pem: S) -> String {
+    let private_key = PKey::private_key_from_pem(private_key_pem.as_ref().as_bytes()).unwrap();
 
     let mut signer = OpenSSLSigner::new(MessageDigest::sha256(), &private_key).unwrap();
     signer.update(data).expect("Cannot sign data");
@@ -43,7 +43,7 @@ pub type Signer = Box<dyn FnOnce(&[u8]) -> String + Send>;
 /// ```
 /// let signer = create_signer(keypair.private_key_to_pem_pkcs8());
 /// let signed_data = signer("my-payload-string".as_bytes());
-pub(crate) fn create_signer(private_key_pem: String) -> Signer {
+pub(crate) fn create_signer<S: AsRef<str>>(private_key_pem: S) -> Signer {
     Box::new(|data| sign_bytes_data_to_string(data, private_key_pem))
 }
 
